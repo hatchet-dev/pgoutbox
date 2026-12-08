@@ -71,7 +71,9 @@ type Outbox interface {
 
 	// AddMessages adds msgs to the topic within the caller's transaction. The
 	// messages become visible to ProcessMessages once tx commits, and are
-	// discarded if it rolls back.
+	// discarded if it rolls back. A topic declared with WithUnloggedTopic or
+	// WithUnloggedTopicPrefix is written to messages_unlogged, every other
+	// topic to messages.
 	//
 	// When the outbox was built with WithPubSub, AddMessages also notifies
 	// subscribers of the topic. A TxPublisher such as NewPGPubSub publishes the
@@ -92,6 +94,10 @@ type Outbox interface {
 	// can drain a topic concurrently. If the topic has an active exclusive
 	// consumer, the caller must hold the lease via AcquireTopic; otherwise
 	// ErrExclusiveLeaseHeld or ErrExclusiveLeaseRequired is returned.
+	//
+	// With WithOwnership the caller declares itself the topic's only consumer:
+	// no lease is checked and no row is locked, and a message that something
+	// else consumed first fails the batch with ErrAlreadyConsumed.
 	ProcessMessages(ctx context.Context, topic string, opts ...ProcessOpt) ([]*sqlc.Message, error)
 
 	// Subscribe drains the topic automatically by listening for a poll or a
@@ -136,6 +142,13 @@ type Outbox interface {
 	// already ended still writes its own grace expiry first, and ReleaseTopics
 	// waits for that write. Topics this instance does not hold are skipped.
 	ReleaseTopics(ctx context.Context, topics []string) error
+
+	// ServerEpoch returns pg_postmaster_start_time() of the server behind the
+	// pool: it changes when the server restarts or a failover moves the pool
+	// to another server. A consumer of an unlogged topic (WithUnloggedTopic)
+	// keeps the last value it saw and rebuilds from durable state when a
+	// later read differs.
+	ServerEpoch(ctx context.Context) (time.Time, error)
 }
 
 // ErrExclusiveLeaseHeld is returned by ProcessMessages when another outbox
@@ -146,6 +159,13 @@ var ErrExclusiveLeaseHeld = errors.New("exclusive lease held by another instance
 // an exclusive consumer but this instance does not hold a live lease, either
 // because AcquireTopic was never called or because the lease has expired.
 var ErrExclusiveLeaseRequired = errors.New("exclusive lease required: call AcquireTopic first")
+
+// ErrAlreadyConsumed is returned by ProcessMessages with WithOwnership when
+// one of the messages it flushed was no longer in the outbox at claim time:
+// something else consumed it, so the caller was not the topic's only consumer
+// after all. The flush transaction is rolled back; the batch's other messages
+// stay in the outbox.
+var ErrAlreadyConsumed = errors.New("message already consumed by another consumer")
 
 // defaultBatchSize is the number of messages ProcessMessages will pull per
 // call when the caller has not specified WithBatchSize.
@@ -197,6 +217,7 @@ type ProcessOpt func(*processOpts)
 
 type processOpts struct {
 	batchSize int32
+	owned     bool
 }
 
 func defaultProcessOpts() *processOpts {
@@ -212,6 +233,27 @@ func WithBatchSize(n int) ProcessOpt {
 			return
 		}
 		opts.batchSize = int32(n)
+	}
+}
+
+// WithOwnership has ProcessMessages treat the caller as the topic's only
+// consumer by construction (the topic is named after this process, or the
+// caller holds the lock on whatever the topic's messages are about), so no
+// lease is checked and no row is locked. A pass over an empty topic is one
+// statement; a pass with messages is a read, then a transaction of the Flush
+// and the claim: four statements instead of the default path's six. The
+// claim is DELETE ... WHERE topic = $1 AND id = ANY($2) RETURNING id, and the
+// batch fails with ErrAlreadyConsumed, rolling the Flush back, when fewer ids
+// come back than were flushed: that is how a violated ownership assumption
+// surfaces.
+//
+// The exclusive lease of the topic, if any instance holds one, is not
+// consulted: ownership replaces it. Owned passes also skip the flush-path
+// activity bump the default path writes, so the topics table is not touched;
+// see WithoutTopicsTrigger for what that means for expiration.
+func WithOwnership() ProcessOpt {
+	return func(opts *processOpts) {
+		opts.owned = true
 	}
 }
 
@@ -288,14 +330,17 @@ type outboxImplOpts struct {
 	defaultExpiration time.Duration
 	logger            zerolog.Logger
 	pubsub            PubSub
+	unloggedTopics    map[string]struct{}
+	unloggedPrefixes  []string
 }
 
 func defaultOpts() *outboxImplOpts {
 	return &outboxImplOpts{
-		schema:      "outbox",
-		autoMigrate: true,
-		expirations: make(map[string]time.Duration),
-		logger:      zerolog.Nop(),
+		schema:         "outbox",
+		autoMigrate:    true,
+		expirations:    make(map[string]time.Duration),
+		logger:         zerolog.Nop(),
+		unloggedTopics: make(map[string]struct{}),
 	}
 }
 
@@ -309,6 +354,10 @@ type outboxImpl struct {
 	// WithTopicExpiration. Written to the topics table on Start so that any
 	// instance can discover the TTL without its own config. Immutable after NewOutbox.
 	expirations map[string]time.Duration
+
+	// unlogged routes each topic to messages or messages_unlogged. Built from
+	// WithUnloggedTopic and WithUnloggedTopicPrefix; immutable after NewOutbox.
+	unlogged unloggedTopics
 
 	// defaultExpiration is used for topics that have no specific TTL configured
 	// via WithTopicExpiration. Zero means no default (those topics are skipped).
@@ -424,6 +473,11 @@ func NewOutbox(ctx context.Context, pool *pgxpool.Pool, fs ...OutboxOpt) (Outbox
 		return nil, err
 	}
 
+	unlogged, err := newUnloggedTopics(opts)
+	if err != nil {
+		return nil, err
+	}
+
 	queries := sqlc.New()
 
 	if opts.autoMigrate {
@@ -442,6 +496,7 @@ func NewOutbox(ctx context.Context, pool *pgxpool.Pool, fs ...OutboxOpt) (Outbox
 		pool:              pool,
 		schema:            opts.schema,
 		instanceID:        uuid.New(),
+		unlogged:          unlogged,
 		expirations:       expirations,
 		defaultExpiration: opts.defaultExpiration,
 		logger:            opts.logger,
@@ -520,7 +575,7 @@ func (o *outboxImpl) AddMessages(ctx context.Context, tx pgx.Tx, topic string, m
 		}
 	}
 
-	_, err := o.queries.InsertMessage(ctx, dbwrap.New(tx, o.schema), params)
+	_, err := o.queries.InsertMessage(ctx, o.wrapFor(tx, topic), params)
 
 	if err != nil {
 		return fmt.Errorf("could not insert messages for topic %q: %w", topic, err)
@@ -899,6 +954,10 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 		opt(po)
 	}
 
+	if po.owned {
+		return o.processOwnedMessages(ctx, topic, f, po)
+	}
+
 	tx, err := o.pool.Begin(ctx)
 
 	if err != nil {
@@ -907,7 +966,7 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 
 	defer tx.Rollback(ctx)
 
-	wrapped := dbwrap.New(tx, o.schema)
+	wrapped := o.wrapFor(tx, topic)
 
 	if err := o.checkExclusiveAccessForUpdate(ctx, wrapped, topic); err != nil {
 		return nil, err
@@ -940,16 +999,9 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 		return nil, fmt.Errorf("flusher failed for topic %q: %w", topic, err)
 	}
 
-	// delete the messages that were flushed
-	msgIDs := make([]int64, len(msgs))
-
-	for i, msg := range msgs {
-		msgIDs[i] = msg.ID
-	}
-
 	err = o.queries.DeleteMessagesByIds(ctx, wrapped, sqlc.DeleteMessagesByIdsParams{
 		Topic: topic,
-		Ids:   msgIDs,
+		Ids:   messageIDs(msgs),
 	})
 
 	if err != nil {
@@ -963,9 +1015,12 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 	// dormant despite live traffic. Since we just processed messages and
 	// already hold the lock that causes the starvation, refresh the activity
 	// stamp here; the query self-gates to the trigger's 30s granularity, so
-	// this is at most one extra row write per topic per window.
-	if err := o.queries.BumpTopicActivityIfStale(ctx, wrapped, topic); err != nil {
-		return nil, fmt.Errorf("could not bump activity for topic %q: %w", topic, err)
+	// this is at most one extra row write per topic per window. An unlogged
+	// topic has no trigger and no expiration, so there is nothing to bump.
+	if !o.isUnlogged(topic) {
+		if err := o.queries.BumpTopicActivityIfStale(ctx, wrapped, topic); err != nil {
+			return nil, fmt.Errorf("could not bump activity for topic %q: %w", topic, err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -973,6 +1028,73 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 	}
 
 	return msgs, nil
+}
+
+// processOwnedMessages is ProcessMessages for WithOwnership. The read takes
+// no transaction and no locks: the caller is the only consumer, so nothing
+// contends, and an empty pass costs one statement. The transaction opened for
+// a non-empty batch holds the Flush and the claim; the claim's RETURNING is
+// the fence that turns a broken ownership assumption into ErrAlreadyConsumed
+// before anything commits.
+func (o *outboxImpl) processOwnedMessages(ctx context.Context, topic string, f Flusher, po *processOpts) ([]*sqlc.Message, error) {
+	msgs, err := o.queries.ReadMessagesByTopic(ctx, o.wrapFor(o.pool, topic), sqlc.ReadMessagesByTopicParams{
+		Topic: topic,
+		Limit: pgtype.Int4{
+			Int32: po.batchSize,
+			Valid: true,
+		},
+	})
+
+	if err != nil {
+		return nil, fmt.Errorf("could not read messages for topic %q: %w", topic, err)
+	}
+
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+
+	tx, err := o.pool.Begin(ctx)
+
+	if err != nil {
+		return nil, fmt.Errorf("could not begin transaction for processing messages for topic %q: %w", topic, err)
+	}
+
+	defer tx.Rollback(ctx)
+
+	if err := f.Flush(&flushContext{Context: ctx, tx: tx}, msgs); err != nil {
+		return nil, fmt.Errorf("flusher failed for topic %q: %w", topic, err)
+	}
+
+	ids := messageIDs(msgs)
+
+	consumed, err := o.queries.ConsumeMessagesByIds(ctx, o.wrapFor(tx, topic), sqlc.ConsumeMessagesByIdsParams{
+		Topic: topic,
+		Ids:   ids,
+	})
+
+	if err != nil {
+		return nil, fmt.Errorf("could not consume messages for topic %q: %w", topic, err)
+	}
+
+	if len(consumed) != len(ids) {
+		return nil, fmt.Errorf("topic %q: %d of %d messages: %w", topic, len(ids)-len(consumed), len(ids), ErrAlreadyConsumed)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("could not commit transaction for processing messages for topic %q: %w", topic, err)
+	}
+
+	return msgs, nil
+}
+
+func messageIDs(msgs []*sqlc.Message) []int64 {
+	ids := make([]int64, len(msgs))
+
+	for i, msg := range msgs {
+		ids[i] = msg.ID
+	}
+
+	return ids
 }
 
 // managedTopic tracks one running maintenance loop. dormant distinguishes a
@@ -1069,6 +1191,11 @@ func (o *outboxImpl) scanTopics(ctx context.Context, lastCatchup time.Time) time
 	var held []string
 	var explicit, dflt claimClass
 	for _, c := range candidates {
+		if o.isUnlogged(c.Topic) {
+			// Expiration maintains the messages table only; an unlogged
+			// topic's row (from AcquireTopic) is not a candidate.
+			continue
+		}
 		ttl := o.defaultExpiration
 		class := &dflt
 		if c.ExpirationNanos.Valid {

@@ -126,6 +126,42 @@ func (q *Queries) ClaimMaintenanceLeases(ctx context.Context, db DBTX, arg Claim
 	return items, nil
 }
 
+const consumeMessagesByIds = `-- name: ConsumeMessagesByIds :many
+DELETE FROM /*tmpl*/ messages /*tmpl*/
+WHERE
+    topic = $1
+    AND id = ANY($2::bigint[])
+RETURNING id
+`
+
+type ConsumeMessagesByIdsParams struct {
+	Topic string  `json:"topic"`
+	Ids   []int64 `json:"ids"`
+}
+
+// The owned-topic claim: RETURNING reports which of the ids were still
+// there. A caller that gets fewer ids back than it asked for fails its
+// batch, because something else consumed one of its messages first.
+func (q *Queries) ConsumeMessagesByIds(ctx context.Context, db DBTX, arg ConsumeMessagesByIdsParams) ([]int64, error) {
+	rows, err := db.Query(ctx, consumeMessagesByIds, arg.Topic, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const countLiveConsumerSessions = `-- name: CountLiveConsumerSessions :one
 SELECT
     COUNT(*) AS live,
@@ -483,6 +519,51 @@ type InsertTopicIfAbsentParams struct {
 func (q *Queries) InsertTopicIfAbsent(ctx context.Context, db DBTX, arg InsertTopicIfAbsentParams) error {
 	_, err := db.Exec(ctx, insertTopicIfAbsent, arg.Topic, arg.ExpirationNanos)
 	return err
+}
+
+const readMessagesByTopic = `-- name: ReadMessagesByTopic :many
+SELECT
+    id, inserted_at, topic, payload
+FROM /*tmpl*/ messages /*tmpl*/
+WHERE
+    topic = $1
+ORDER BY
+    id ASC
+LIMIT
+    COALESCE($2::integer, 100)
+`
+
+type ReadMessagesByTopicParams struct {
+	Topic string      `json:"topic"`
+	Limit pgtype.Int4 `json:"limit"`
+}
+
+// The owned-topic read (WithOwnership): the caller is the topic's only
+// consumer by construction, so no row is locked and no lease is checked.
+// ConsumeMessagesByIds is what catches a violated assumption.
+func (q *Queries) ReadMessagesByTopic(ctx context.Context, db DBTX, arg ReadMessagesByTopicParams) ([]*Message, error) {
+	rows, err := db.Query(ctx, readMessagesByTopic, arg.Topic, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []*Message
+	for rows.Next() {
+		var i Message
+		if err := rows.Scan(
+			&i.ID,
+			&i.InsertedAt,
+			&i.Topic,
+			&i.Payload,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, &i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const releaseMaintenanceLease = `-- name: ReleaseMaintenanceLease :exec

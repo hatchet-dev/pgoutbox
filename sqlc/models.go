@@ -28,6 +28,13 @@ type Message struct {
 	Payload    []byte             `json:"payload"`
 }
 
+type MessagesUnlogged struct {
+	ID         int64              `json:"id"`
+	InsertedAt pgtype.Timestamptz `json:"inserted_at"`
+	Topic      string             `json:"topic"`
+	Payload    []byte             `json:"payload"`
+}
+
 type Topic struct {
 	Topic                      string             `json:"topic"`
 	ExpirationNanos            pgtype.Int8        `json:"expiration_nanos"`

@@ -20,6 +20,13 @@
 // lease with automatic failover. [WithTopicExpiration] and
 // [WithDefaultExpiration] delete old messages in the background.
 //
+// For topics whose messages only announce state durable elsewhere,
+// [WithUnloggedTopic] and [WithUnloggedTopicPrefix] route a topic to the
+// UNLOGGED, trigger-free messages_unlogged table (consumers detect a server
+// restart with [Outbox.ServerEpoch] and rebuild), and [WithOwnership]
+// consumes a topic the caller owns without a lease or row locks. The defaults
+// are unchanged without them.
+//
 // A minimal setup looks like:
 //
 //	type printFlusher struct{}

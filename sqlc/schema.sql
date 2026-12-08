@@ -106,3 +106,12 @@ CREATE TABLE consumer_sessions (
     maintains_default_expiration BOOLEAN     NOT NULL DEFAULT FALSE,
     CONSTRAINT consumer_sessions_pkey PRIMARY KEY (consumer_id)
 );
+CREATE UNLOGGED TABLE messages_unlogged (
+    id BIGINT GENERATED ALWAYS AS IDENTITY,
+    inserted_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    topic TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    CONSTRAINT messages_unlogged_pkey PRIMARY KEY (topic, id)
+);
+
+CREATE INDEX messages_unlogged_topic_inserted_at_idx ON messages_unlogged (topic, inserted_at);
