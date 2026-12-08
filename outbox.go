@@ -71,7 +71,9 @@ type Outbox interface {
 
 	// AddMessages adds msgs to the topic within the caller's transaction. The
 	// messages become visible to ProcessMessages once tx commits, and are
-	// discarded if it rolls back.
+	// discarded if it rolls back. A topic declared with WithUnloggedTopic or
+	// WithUnloggedTopicPrefix is written to messages_unlogged, every other
+	// topic to messages.
 	//
 	// When the outbox was built with WithPubSub, AddMessages also notifies
 	// subscribers of the topic. A TxPublisher such as NewPGPubSub publishes the
@@ -140,6 +142,13 @@ type Outbox interface {
 	// already ended still writes its own grace expiry first, and ReleaseTopics
 	// waits for that write. Topics this instance does not hold are skipped.
 	ReleaseTopics(ctx context.Context, topics []string) error
+
+	// ServerEpoch returns pg_postmaster_start_time() of the server behind the
+	// pool: it changes when the server restarts or a failover moves the pool
+	// to another server. A consumer of an unlogged topic (WithUnloggedTopic)
+	// keeps the last value it saw and rebuilds from durable state when a
+	// later read differs.
+	ServerEpoch(ctx context.Context) (time.Time, error)
 }
 
 // ErrExclusiveLeaseHeld is returned by ProcessMessages when another outbox
@@ -321,14 +330,17 @@ type outboxImplOpts struct {
 	defaultExpiration time.Duration
 	logger            zerolog.Logger
 	pubsub            PubSub
+	unloggedTopics    map[string]struct{}
+	unloggedPrefixes  []string
 }
 
 func defaultOpts() *outboxImplOpts {
 	return &outboxImplOpts{
-		schema:      "outbox",
-		autoMigrate: true,
-		expirations: make(map[string]time.Duration),
-		logger:      zerolog.Nop(),
+		schema:         "outbox",
+		autoMigrate:    true,
+		expirations:    make(map[string]time.Duration),
+		logger:         zerolog.Nop(),
+		unloggedTopics: make(map[string]struct{}),
 	}
 }
 
@@ -342,6 +354,10 @@ type outboxImpl struct {
 	// WithTopicExpiration. Written to the topics table on Start so that any
 	// instance can discover the TTL without its own config. Immutable after NewOutbox.
 	expirations map[string]time.Duration
+
+	// unlogged routes each topic to messages or messages_unlogged. Built from
+	// WithUnloggedTopic and WithUnloggedTopicPrefix; immutable after NewOutbox.
+	unlogged unloggedTopics
 
 	// defaultExpiration is used for topics that have no specific TTL configured
 	// via WithTopicExpiration. Zero means no default (those topics are skipped).
@@ -457,6 +473,11 @@ func NewOutbox(ctx context.Context, pool *pgxpool.Pool, fs ...OutboxOpt) (Outbox
 		return nil, err
 	}
 
+	unlogged, err := newUnloggedTopics(opts)
+	if err != nil {
+		return nil, err
+	}
+
 	queries := sqlc.New()
 
 	if opts.autoMigrate {
@@ -475,6 +496,7 @@ func NewOutbox(ctx context.Context, pool *pgxpool.Pool, fs ...OutboxOpt) (Outbox
 		pool:              pool,
 		schema:            opts.schema,
 		instanceID:        uuid.New(),
+		unlogged:          unlogged,
 		expirations:       expirations,
 		defaultExpiration: opts.defaultExpiration,
 		logger:            opts.logger,
@@ -553,7 +575,7 @@ func (o *outboxImpl) AddMessages(ctx context.Context, tx pgx.Tx, topic string, m
 		}
 	}
 
-	_, err := o.queries.InsertMessage(ctx, dbwrap.New(tx, o.schema), params)
+	_, err := o.queries.InsertMessage(ctx, o.wrapFor(tx, topic), params)
 
 	if err != nil {
 		return fmt.Errorf("could not insert messages for topic %q: %w", topic, err)
@@ -944,7 +966,7 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 
 	defer tx.Rollback(ctx)
 
-	wrapped := dbwrap.New(tx, o.schema)
+	wrapped := o.wrapFor(tx, topic)
 
 	if err := o.checkExclusiveAccessForUpdate(ctx, wrapped, topic); err != nil {
 		return nil, err
@@ -993,9 +1015,12 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 	// dormant despite live traffic. Since we just processed messages and
 	// already hold the lock that causes the starvation, refresh the activity
 	// stamp here; the query self-gates to the trigger's 30s granularity, so
-	// this is at most one extra row write per topic per window.
-	if err := o.queries.BumpTopicActivityIfStale(ctx, wrapped, topic); err != nil {
-		return nil, fmt.Errorf("could not bump activity for topic %q: %w", topic, err)
+	// this is at most one extra row write per topic per window. An unlogged
+	// topic has no trigger and no expiration, so there is nothing to bump.
+	if !o.isUnlogged(topic) {
+		if err := o.queries.BumpTopicActivityIfStale(ctx, wrapped, topic); err != nil {
+			return nil, fmt.Errorf("could not bump activity for topic %q: %w", topic, err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -1012,7 +1037,7 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 // the fence that turns a broken ownership assumption into ErrAlreadyConsumed
 // before anything commits.
 func (o *outboxImpl) processOwnedMessages(ctx context.Context, topic string, f Flusher, po *processOpts) ([]*sqlc.Message, error) {
-	msgs, err := o.queries.ReadMessagesByTopic(ctx, dbwrap.New(o.pool, o.schema), sqlc.ReadMessagesByTopicParams{
+	msgs, err := o.queries.ReadMessagesByTopic(ctx, o.wrapFor(o.pool, topic), sqlc.ReadMessagesByTopicParams{
 		Topic: topic,
 		Limit: pgtype.Int4{
 			Int32: po.batchSize,
@@ -1042,7 +1067,7 @@ func (o *outboxImpl) processOwnedMessages(ctx context.Context, topic string, f F
 
 	ids := messageIDs(msgs)
 
-	consumed, err := o.queries.ConsumeMessagesByIds(ctx, dbwrap.New(tx, o.schema), sqlc.ConsumeMessagesByIdsParams{
+	consumed, err := o.queries.ConsumeMessagesByIds(ctx, o.wrapFor(tx, topic), sqlc.ConsumeMessagesByIdsParams{
 		Topic: topic,
 		Ids:   ids,
 	})
@@ -1166,6 +1191,11 @@ func (o *outboxImpl) scanTopics(ctx context.Context, lastCatchup time.Time) time
 	var held []string
 	var explicit, dflt claimClass
 	for _, c := range candidates {
+		if o.isUnlogged(c.Topic) {
+			// Expiration maintains the messages table only; an unlogged
+			// topic's row (from AcquireTopic) is not a candidate.
+			continue
+		}
 		ttl := o.defaultExpiration
 		class := &dflt
 		if c.ExpirationNanos.Valid {

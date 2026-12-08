@@ -49,7 +49,7 @@ func (s *statementTracer) recorded() []string {
 // newTracedOutbox returns an outbox on its own pool whose statements tracer
 // records, with the outbox's background goroutines already stopped so that
 // only the test's own calls are recorded.
-func newTracedOutbox(t *testing.T, ctx context.Context, schema string) (pgoutbox.Outbox, *statementTracer) {
+func newTracedOutbox(t *testing.T, ctx context.Context, schema string, opts ...pgoutbox.OutboxOpt) (pgoutbox.Outbox, *statementTracer) {
 	t.Helper()
 
 	tracer := &statementTracer{}
@@ -65,7 +65,7 @@ func newTracedOutbox(t *testing.T, ctx context.Context, schema string) (pgoutbox
 	// this ctx ends; end it right away so their statements never mix with
 	// the ones under test. ProcessMessages takes its own ctx.
 	outboxCtx, cancelOutbox := context.WithCancel(ctx)
-	ob, err := pgoutbox.NewOutbox(outboxCtx, pool, pgoutbox.WithSchema(schema))
+	ob, err := pgoutbox.NewOutbox(outboxCtx, pool, append([]pgoutbox.OutboxOpt{pgoutbox.WithSchema(schema)}, opts...)...)
 	require.NoError(t, err)
 	cancelOutbox()
 	time.Sleep(200 * time.Millisecond)
@@ -124,6 +124,40 @@ func TestOwnership_FourRoundTripsInsteadOfSix(t *testing.T) {
 	assert.Len(t, tracer.recorded(), 1, "owned empty pass statements: %q", tracer.recorded())
 }
 
+func TestOwnership_UnloggedTopicSameStatementsMinusTheBump(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	schema := uniqueSchema(t)
+	ob, tracer := newTracedOutbox(t, ctx, schema, pgoutbox.WithUnloggedTopic("dispatch"))
+	flusher := &captureFlusher{}
+	ob.AddFlusher("dispatch", flusher)
+
+	// The default path on an unlogged topic skips the activity bump (no
+	// trigger, no expiration): five statements, all against messages_unlogged.
+	insertMessages(t, ctx, ob, "dispatch", 3)
+	tracer.reset()
+	msgs, err := ob.ProcessMessages(ctx, "dispatch")
+	require.NoError(t, err)
+	require.Len(t, msgs, 3)
+	assert.Len(t, tracer.recorded(), 5, "default path statements: %q", tracer.recorded())
+
+	// The owned path is the same four statements as on the logged table.
+	insertMessages(t, ctx, ob, "dispatch", 3)
+	tracer.reset()
+	msgs, err = ob.ProcessMessages(ctx, "dispatch", pgoutbox.WithOwnership())
+	require.NoError(t, err)
+	require.Len(t, msgs, 3)
+	recorded := tracer.recorded()
+	require.Len(t, recorded, 4, "owned path statements: %q", recorded)
+	assert.True(t, strings.HasPrefix(recorded[0], "-- name: ReadMessagesByTopic"), recorded[0])
+	assert.True(t, strings.HasPrefix(recorded[2], "-- name: ConsumeMessagesByIds"), recorded[2])
+	assert.Equal(t, 0, countTableMessages(t, ctx, schema, "messages_unlogged", "dispatch"))
+	assert.Len(t, flusher.Received(), 6)
+}
+
 func TestOwnership_RespectsBatchSizeAndOrder(t *testing.T) {
 	t.Parallel()
 
@@ -160,10 +194,11 @@ func TestOwnership_RespectsBatchSizeAndOrder(t *testing.T) {
 // consumer of the topic would. It also writes a side-table row inside the
 // flush transaction so the test can see that row roll back.
 type stealingFlusher struct {
-	schema string
-	table  string
-	once   sync.Once
-	stolen int64
+	schema        string
+	messagesTable string // "messages" or "messages_unlogged"
+	table         string
+	once          sync.Once
+	stolen        int64
 }
 
 func (f *stealingFlusher) Flush(ctx pgoutbox.FlushContext, msgs []*sqlc.Message) error {
@@ -176,7 +211,7 @@ func (f *stealingFlusher) Flush(ctx pgoutbox.FlushContext, msgs []*sqlc.Message)
 	var err error
 	f.once.Do(func() {
 		f.stolen = msgs[0].ID
-		query := fmt.Sprintf("DELETE FROM %s.messages WHERE topic = $1 AND id = $2", pgx.Identifier{f.schema}.Sanitize())
+		query := fmt.Sprintf("DELETE FROM %s WHERE topic = $1 AND id = $2", pgx.Identifier{f.schema, f.messagesTable}.Sanitize())
 		_, err = sharedPool.Exec(ctx, query, msgs[0].Topic, msgs[0].ID)
 	})
 	return err
@@ -185,39 +220,52 @@ func (f *stealingFlusher) Flush(ctx pgoutbox.FlushContext, msgs []*sqlc.Message)
 func TestOwnership_FailsBatchWhenMessageAlreadyConsumed(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+	for _, tc := range []struct {
+		name, messagesTable string
+		opts                []pgoutbox.OutboxOpt
+	}{
+		{name: "logged", messagesTable: "messages"},
+		{name: "unlogged", messagesTable: "messages_unlogged", opts: []pgoutbox.OutboxOpt{pgoutbox.WithUnloggedTopic("orders")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	schema := uniqueSchema(t)
-	ob, err := pgoutbox.NewOutbox(ctx, sharedPool, pgoutbox.WithSchema(schema))
-	require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
 
-	table := createSideTable(t, ctx, schema)
-	flusher := &stealingFlusher{schema: schema, table: table}
-	ob.AddFlusher("orders", flusher)
-	rawInsertMessages(t, ctx, schema, "orders", 4)
+			schema := uniqueSchema(t)
+			ob, err := pgoutbox.NewOutbox(ctx, sharedPool, append([]pgoutbox.OutboxOpt{pgoutbox.WithSchema(schema)}, tc.opts...)...)
+			require.NoError(t, err)
 
-	// The owned read takes no locks, so the steal inside Flush goes through,
-	// and the claim then comes back one id short.
-	msgs, err := ob.ProcessMessages(ctx, "orders", pgoutbox.WithOwnership())
-	require.ErrorIs(t, err, pgoutbox.ErrAlreadyConsumed)
-	assert.Contains(t, err.Error(), "1 of 4 messages")
-	assert.Nil(t, msgs)
+			table := createSideTable(t, ctx, schema)
+			flusher := &stealingFlusher{schema: schema, messagesTable: tc.messagesTable, table: table}
+			ob.AddFlusher("orders", flusher)
+			insertMessages(t, ctx, ob, "orders", 4)
+			require.Equal(t, 4, countTableMessages(t, ctx, schema, tc.messagesTable, "orders"))
 
-	// The flush transaction rolled back: no side rows, and the three
-	// messages nobody stole are still there.
-	assert.Equal(t, 0, countSideRows(t, ctx, table))
-	assert.Equal(t, 3, countMessages(t, ctx, schema, "orders"))
+			// The owned read takes no locks, so the steal inside Flush goes
+			// through, and the claim then comes back one id short.
+			msgs, err := ob.ProcessMessages(ctx, "orders", pgoutbox.WithOwnership())
+			require.ErrorIs(t, err, pgoutbox.ErrAlreadyConsumed)
+			assert.Contains(t, err.Error(), "1 of 4 messages")
+			assert.Nil(t, msgs)
 
-	// The next pass, with nothing stolen, goes through.
-	msgs, err = ob.ProcessMessages(ctx, "orders", pgoutbox.WithOwnership())
-	require.NoError(t, err)
-	require.Len(t, msgs, 3)
-	for _, m := range msgs {
-		assert.NotEqual(t, flusher.stolen, m.ID)
+			// The flush transaction rolled back: no side rows, and the three
+			// messages nobody stole are still there.
+			assert.Equal(t, 0, countSideRows(t, ctx, table))
+			assert.Equal(t, 3, countTableMessages(t, ctx, schema, tc.messagesTable, "orders"))
+
+			// The next pass, with nothing stolen, goes through.
+			msgs, err = ob.ProcessMessages(ctx, "orders", pgoutbox.WithOwnership())
+			require.NoError(t, err)
+			require.Len(t, msgs, 3)
+			for _, m := range msgs {
+				assert.NotEqual(t, flusher.stolen, m.ID)
+			}
+			assert.Equal(t, 3, countSideRows(t, ctx, table))
+			assert.Equal(t, 0, countTableMessages(t, ctx, schema, tc.messagesTable, "orders"))
+		})
 	}
-	assert.Equal(t, 3, countSideRows(t, ctx, table))
-	assert.Equal(t, 0, countMessages(t, ctx, schema, "orders"))
 }
 
 func TestOwnership_DoesNotConsultExclusiveLease(t *testing.T) {
