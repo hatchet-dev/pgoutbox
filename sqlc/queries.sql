@@ -22,6 +22,30 @@ WHERE
     topic = @topic
     AND id = ANY(@ids::bigint[]);
 
+-- name: ReadMessagesByTopic :many
+-- The owned-topic read (WithOwnership): the caller is the topic's only
+-- consumer by construction, so no row is locked and no lease is checked.
+-- ConsumeMessagesByIds is what catches a violated assumption.
+SELECT
+    *
+FROM /*tmpl*/ messages /*tmpl*/
+WHERE
+    topic = $1
+ORDER BY
+    id ASC
+LIMIT
+    COALESCE(sqlc.narg('limit')::integer, 100);
+
+-- name: ConsumeMessagesByIds :many
+-- The owned-topic claim: RETURNING reports which of the ids were still
+-- there. A caller that gets fewer ids back than it asked for fails its
+-- batch, because something else consumed one of its messages first.
+DELETE FROM /*tmpl*/ messages /*tmpl*/
+WHERE
+    topic = @topic
+    AND id = ANY(@ids::bigint[])
+RETURNING id;
+
 -- name: GetOldestMessageInsertedAt :one
 SELECT inserted_at FROM /*tmpl*/ messages /*tmpl*/
 WHERE topic = $1

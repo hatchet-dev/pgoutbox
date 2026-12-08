@@ -92,6 +92,10 @@ type Outbox interface {
 	// can drain a topic concurrently. If the topic has an active exclusive
 	// consumer, the caller must hold the lease via AcquireTopic; otherwise
 	// ErrExclusiveLeaseHeld or ErrExclusiveLeaseRequired is returned.
+	//
+	// With WithOwnership the caller declares itself the topic's only consumer:
+	// no lease is checked and no row is locked, and a message that something
+	// else consumed first fails the batch with ErrAlreadyConsumed.
 	ProcessMessages(ctx context.Context, topic string, opts ...ProcessOpt) ([]*sqlc.Message, error)
 
 	// Subscribe drains the topic automatically by listening for a poll or a
@@ -147,6 +151,13 @@ var ErrExclusiveLeaseHeld = errors.New("exclusive lease held by another instance
 // because AcquireTopic was never called or because the lease has expired.
 var ErrExclusiveLeaseRequired = errors.New("exclusive lease required: call AcquireTopic first")
 
+// ErrAlreadyConsumed is returned by ProcessMessages with WithOwnership when
+// one of the messages it flushed was no longer in the outbox at claim time:
+// something else consumed it, so the caller was not the topic's only consumer
+// after all. The flush transaction is rolled back; the batch's other messages
+// stay in the outbox.
+var ErrAlreadyConsumed = errors.New("message already consumed by another consumer")
+
 // defaultBatchSize is the number of messages ProcessMessages will pull per
 // call when the caller has not specified WithBatchSize.
 const defaultBatchSize = 1000
@@ -197,6 +208,7 @@ type ProcessOpt func(*processOpts)
 
 type processOpts struct {
 	batchSize int32
+	owned     bool
 }
 
 func defaultProcessOpts() *processOpts {
@@ -212,6 +224,27 @@ func WithBatchSize(n int) ProcessOpt {
 			return
 		}
 		opts.batchSize = int32(n)
+	}
+}
+
+// WithOwnership has ProcessMessages treat the caller as the topic's only
+// consumer by construction (the topic is named after this process, or the
+// caller holds the lock on whatever the topic's messages are about), so no
+// lease is checked and no row is locked. A pass over an empty topic is one
+// statement; a pass with messages is a read, then a transaction of the Flush
+// and the claim: four statements instead of the default path's six. The
+// claim is DELETE ... WHERE topic = $1 AND id = ANY($2) RETURNING id, and the
+// batch fails with ErrAlreadyConsumed, rolling the Flush back, when fewer ids
+// come back than were flushed: that is how a violated ownership assumption
+// surfaces.
+//
+// The exclusive lease of the topic, if any instance holds one, is not
+// consulted: ownership replaces it. Owned passes also skip the flush-path
+// activity bump the default path writes, so the topics table is not touched;
+// see WithoutTopicsTrigger for what that means for expiration.
+func WithOwnership() ProcessOpt {
+	return func(opts *processOpts) {
+		opts.owned = true
 	}
 }
 
@@ -899,6 +932,10 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 		opt(po)
 	}
 
+	if po.owned {
+		return o.processOwnedMessages(ctx, topic, f, po)
+	}
+
 	tx, err := o.pool.Begin(ctx)
 
 	if err != nil {
@@ -940,16 +977,9 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 		return nil, fmt.Errorf("flusher failed for topic %q: %w", topic, err)
 	}
 
-	// delete the messages that were flushed
-	msgIDs := make([]int64, len(msgs))
-
-	for i, msg := range msgs {
-		msgIDs[i] = msg.ID
-	}
-
 	err = o.queries.DeleteMessagesByIds(ctx, wrapped, sqlc.DeleteMessagesByIdsParams{
 		Topic: topic,
-		Ids:   msgIDs,
+		Ids:   messageIDs(msgs),
 	})
 
 	if err != nil {
@@ -973,6 +1003,73 @@ func (o *outboxImpl) ProcessMessages(ctx context.Context, topic string, popts ..
 	}
 
 	return msgs, nil
+}
+
+// processOwnedMessages is ProcessMessages for WithOwnership. The read takes
+// no transaction and no locks: the caller is the only consumer, so nothing
+// contends, and an empty pass costs one statement. The transaction opened for
+// a non-empty batch holds the Flush and the claim; the claim's RETURNING is
+// the fence that turns a broken ownership assumption into ErrAlreadyConsumed
+// before anything commits.
+func (o *outboxImpl) processOwnedMessages(ctx context.Context, topic string, f Flusher, po *processOpts) ([]*sqlc.Message, error) {
+	msgs, err := o.queries.ReadMessagesByTopic(ctx, dbwrap.New(o.pool, o.schema), sqlc.ReadMessagesByTopicParams{
+		Topic: topic,
+		Limit: pgtype.Int4{
+			Int32: po.batchSize,
+			Valid: true,
+		},
+	})
+
+	if err != nil {
+		return nil, fmt.Errorf("could not read messages for topic %q: %w", topic, err)
+	}
+
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+
+	tx, err := o.pool.Begin(ctx)
+
+	if err != nil {
+		return nil, fmt.Errorf("could not begin transaction for processing messages for topic %q: %w", topic, err)
+	}
+
+	defer tx.Rollback(ctx)
+
+	if err := f.Flush(&flushContext{Context: ctx, tx: tx}, msgs); err != nil {
+		return nil, fmt.Errorf("flusher failed for topic %q: %w", topic, err)
+	}
+
+	ids := messageIDs(msgs)
+
+	consumed, err := o.queries.ConsumeMessagesByIds(ctx, dbwrap.New(tx, o.schema), sqlc.ConsumeMessagesByIdsParams{
+		Topic: topic,
+		Ids:   ids,
+	})
+
+	if err != nil {
+		return nil, fmt.Errorf("could not consume messages for topic %q: %w", topic, err)
+	}
+
+	if len(consumed) != len(ids) {
+		return nil, fmt.Errorf("topic %q: %d of %d messages: %w", topic, len(ids)-len(consumed), len(ids), ErrAlreadyConsumed)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("could not commit transaction for processing messages for topic %q: %w", topic, err)
+	}
+
+	return msgs, nil
+}
+
+func messageIDs(msgs []*sqlc.Message) []int64 {
+	ids := make([]int64, len(msgs))
+
+	for i, msg := range msgs {
+		ids[i] = msg.ID
+	}
+
+	return ids
 }
 
 // managedTopic tracks one running maintenance loop. dormant distinguishes a
