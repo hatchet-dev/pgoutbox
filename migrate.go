@@ -45,6 +45,17 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, opts ...OutboxOpt) error {
 	return runMigrations(ctx, pool, o.schema)
 }
 
+// migrationConnConfig returns a copy of cfg's connection config with
+// search_path pinned to schema, so the unqualified CREATE TABLE in the migration
+// body lands in the configured schema. The value is quoted because Postgres
+// folds an unquoted search_path entry to lower case, which would send a
+// mixed-case schema such as "MyOutbox" to a different (missing) schema.
+func migrationConnConfig(cfg *pgxpool.Config, schema string) *pgx.ConnConfig {
+	connConfig := cfg.Copy().ConnConfig
+	connConfig.RuntimeParams["search_path"] = pgx.Identifier{schema}.Sanitize()
+	return connConfig
+}
+
 func runMigrations(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	if err := validateSchemaName(schema); err != nil {
 		return err
@@ -56,14 +67,7 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool, schema string) error
 		return fmt.Errorf("could not create schema %q: %w", schema, err)
 	}
 
-	// Pin search_path on every conn so the unqualified CREATE TABLE in the
-	// migration body lands in the configured schema. Safe to use the raw
-	// value here because validateSchemaName has already restricted it to
-	// identifier-safe characters.
-	connConfig := pool.Config().Copy().ConnConfig
-	connConfig.RuntimeParams["search_path"] = schema
-
-	db := stdlib.OpenDB(*connConfig)
+	db := stdlib.OpenDB(*migrationConnConfig(pool.Config(), schema))
 	defer db.Close()
 
 	fsys, err := fs.Sub(embedMigrations, "sqlc/migrations")
