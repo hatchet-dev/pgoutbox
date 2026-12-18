@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -503,6 +504,39 @@ func TestOutbox_TableLandsInConfiguredSchema(t *testing.T) {
 	).Scan(&schemaName)
 	require.NoError(t, err)
 	assert.Equal(t, schema, schemaName)
+}
+
+func TestOutbox_MixedCaseSchema(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	// Mixed case exercises quoting: an unquoted search_path would fold the name
+	// to lower case and run the migrations against a different schema.
+	schema := "MyOutbox_" + uniqueSchema(t)
+
+	outbox, err := pgoutbox.NewOutbox(ctx, sharedPool, pgoutbox.WithSchema(schema))
+	require.NoError(t, err)
+	require.True(t, messagesTableExists(t, ctx, schema))
+	require.False(t, messagesTableExists(t, ctx, strings.ToLower(schema)),
+		"folded lower-case schema must not receive the tables")
+
+	flusher := &captureFlusher{}
+	outbox.AddFlusher("orders", flusher)
+
+	tx, err := sharedPool.Begin(ctx)
+	require.NoError(t, err)
+	require.NoError(t, outbox.AddMessages(ctx, tx, "orders", []pgoutbox.MessageOpts{
+		{Payload: mustPayload(t, map[string]any{"id": 1})},
+	}))
+	require.NoError(t, tx.Commit(ctx))
+	require.Equal(t, 1, countMessages(t, ctx, schema, "orders"))
+
+	_, err = outbox.ProcessMessages(ctx, "orders")
+	require.NoError(t, err)
+	assert.Len(t, flusher.Received(), 1)
+	assert.Equal(t, 0, countMessages(t, ctx, schema, "orders"))
 }
 
 // createSideTable creates a simple (msg_id bigint) table in the given schema

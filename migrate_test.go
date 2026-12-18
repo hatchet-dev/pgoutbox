@@ -1,6 +1,10 @@
 package pgoutbox
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
 
 func TestValidateSchemaName(t *testing.T) {
 	t.Parallel()
@@ -53,4 +57,28 @@ func repeat(s string, n int) string {
 		out = append(out, s...)
 	}
 	return string(out)
+}
+
+func TestMigrationConnConfigQuotesSearchPath(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := pgxpool.ParseConfig("postgres://user:password@localhost:5432/test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for schema, want := range map[string]string{
+		"outbox":   `"outbox"`,
+		"MyOutbox": `"MyOutbox"`,
+		"_Out_1":   `"_Out_1"`,
+	} {
+		got := migrationConnConfig(cfg, schema).RuntimeParams["search_path"]
+		if got != want {
+			t.Errorf("search_path for schema %q = %q, want %q", schema, got, want)
+		}
+	}
+
+	if _, ok := cfg.ConnConfig.RuntimeParams["search_path"]; ok {
+		t.Error("migrationConnConfig mutated the caller's pool config")
+	}
 }
